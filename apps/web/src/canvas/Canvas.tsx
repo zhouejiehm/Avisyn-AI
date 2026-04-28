@@ -1,0 +1,1420 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import ReactFlow, {
+  Background,
+  Controls,
+  MiniMap,
+  useReactFlow,
+  NodeTypes,
+  ConnectionLineType,
+  ReactFlowProvider,
+  EdgeTypes,
+  MarkerType,
+} from 'reactflow'
+import 'reactflow/dist/style.css'
+
+import TaskNode from './nodes/TaskNode'
+import GroupNode from './nodes/GroupNode'
+import IONode from './nodes/IONode'
+import { useRFStore } from './store'
+import { toast } from '../ui/toast'
+import { applyTemplateAt } from '../templates'
+import { Paper, Stack, Button, Divider, Group, Text, useMantineColorScheme, useMantineTheme } from '@mantine/core'
+import { getCurrentLanguage, setLanguage, $, $t } from './i18n'
+import TypedEdge from './edges/TypedEdge'
+import OrthTypedEdge from './edges/OrthTypedEdge'
+import { useUIStore } from '../ui/uiStore'
+import { runFlowDag } from '../runner/dag'
+import { useInsertMenuStore } from './insertMenuStore'
+import { uuid } from 'zod/v4'
+import { getQuickStartSampleFlow } from './quickStartSample'
+import { getHandleTypeLabel } from './utils/handleLabels'
+import { isImageEditModel } from '../config/models'
+import { subscribeTaskProgress, type TaskProgressEventMessage } from '../api/taskProgress'
+import { useAuth } from '../auth/store'
+
+// 限制不同节点类型之间的连接关系；未匹配的类型默认放行，避免阻塞用户操作
+const isValidEdgeByType = (sourceKind?: string | null, targetKind?: string | null) => {
+  if (!sourceKind || !targetKind) return true
+  const allow: Record<string, string[]> = {
+    textToImage: ['composeVideo', 'storyboard', 'video', 'image'],
+    image: ['composeVideo', 'storyboard', 'video', 'image'],
+    video: ['composeVideo', 'storyboard', 'video'],
+    composeVideo: ['composeVideo', 'storyboard', 'video'],
+    storyboard: ['composeVideo', 'storyboard', 'video'],
+    tts: ['composeVideo', 'video'],
+    subtitleAlign: ['composeVideo', 'video', 'storyboard'],
+    character: ['composeVideo', 'storyboard', 'video', 'character'],
+    subflow: ['composeVideo', 'storyboard', 'video', 'image', 'character', 'subflow'],
+  }
+  const targets = allow[sourceKind]
+  if (!targets) return true
+  return targets.includes(targetKind)
+}
+
+const isImageKind = (kind?: string | null) =>
+  kind === 'image' || kind === 'textToImage' || kind === 'mosaic'
+
+const nodeTypes: NodeTypes = {
+  taskNode: TaskNode,
+  groupNode: GroupNode,
+  ioNode: IONode,
+}
+
+const edgeTypes: EdgeTypes = {
+  typed: TypedEdge,
+  orth: OrthTypedEdge,
+}
+
+function CanvasInner(): JSX.Element {
+  const { nodes, edges, onNodesChange, onEdgesChange, onConnect, load } = useRFStore()
+  const focusStack = useUIStore(s => s.focusStack)
+  const focusGroupId = focusStack.length ? focusStack[focusStack.length - 1] : null
+  const viewOnly = useUIStore(s => s.viewOnly)
+  const edgeRoute = useUIStore(s => s.edgeRoute)
+  const enterGroupFocus = useUIStore(s => s.enterGroupFocus)
+  const exitGroupFocus = useUIStore(s => s.exitGroupFocus)
+  const exitAllFocus = useUIStore(s => s.exitAllFocus)
+  const deleteNode = useRFStore(s => s.deleteNode)
+  const deleteEdge = useRFStore(s => s.deleteEdge)
+  const duplicateNode = useRFStore(s => s.duplicateNode)
+  const pasteFromClipboardAt = useRFStore(s => s.pasteFromClipboardAt)
+  const importWorkflow = useRFStore(s => s.importWorkflow)
+  const formatTree = useRFStore(s => s.formatTree)
+  const runSelected = useRFStore(s => s.runSelected)
+  const cancelNode = useRFStore(s => s.cancelNode)
+  const rf = useReactFlow()
+  const theme = useMantineTheme()
+  const { colorScheme } = useMantineColorScheme()
+  const isDarkCanvas = colorScheme === 'dark'
+  const rgba = (color: string, alpha: number) => typeof theme.fn?.rgba === 'function' ? theme.fn.rgba(color, alpha) : color
+  const backgroundGridColor = isDarkCanvas ? theme.colors.dark[5] : theme.colors.gray[2]
+  const connectionStrokeColor =
+    theme.colors[theme.primaryColor]?.[isDarkCanvas ? 4 : 6] ||
+    theme.colors.blue[isDarkCanvas ? 4 : 6]
+  const edgeMarkerColor = isDarkCanvas ? theme.colors.gray[6] : theme.colors.gray[5]
+  const emptyGuideBackground = isDarkCanvas ? rgba(theme.colors.dark[7], 0.9) : rgba(theme.white, 0.95)
+  const emptyGuideTextColor = isDarkCanvas ? theme.white : theme.colors.dark[6]
+  const selectionBorderColor = rgba(isDarkCanvas ? theme.white : theme.colors.gray[6], isDarkCanvas ? 0.35 : 0.5)
+  const [connectingType, setConnectingType] = useState<string | null>(null)
+  const [mouse, setMouse] = useState<{x:number;y:number}>({x:0,y:0})
+  const [menu, setMenu] = useState<{ show: boolean; x: number; y: number; type: 'node'|'edge'|'canvas'; id?: string } | null>(null)
+  const [guides, setGuides] = useState<{ vx?: number; hy?: number } | null>(null)
+  const [longSelect, setLongSelect] = useState(false)
+  const downPos = useRef<{x:number;y:number}|null>(null)
+  const timerRef = useRef<number | undefined>(undefined)
+  const [dragging, setDragging] = useState(false)
+  const [currentLang, setCurrentLangState] = useState(getCurrentLanguage())
+  const insertMenu = useInsertMenuStore(s => ({ open: s.open, x: s.x, y: s.y, edgeId: s.edgeId, fromNodeId: s.fromNodeId, fromHandle: s.fromHandle }))
+  const closeInsertMenu = useInsertMenuStore(s => s.closeMenu)
+  const authToken = useAuth(s => s.token)
+  const langGraphChatOpen = useUIStore(s => s.langGraphChatOpen)
+  const viewOnlyFormattedOnceRef = useRef(false)
+
+  const handleTaskProgress = useCallback((event: TaskProgressEventMessage) => {
+    if (!event || !event.nodeId) return
+    const { setNodeStatus, appendLog } = useRFStore.getState()
+    const rawProgress = typeof event.progress === 'number' && Number.isFinite(event.progress)
+      ? Math.max(0, Math.min(100, Math.round(event.progress)))
+      : undefined
+    if (event.message) {
+      const label = new Date(event.timestamp ?? Date.now()).toLocaleTimeString()
+      appendLog(event.nodeId, `[${label}] ${event.message}`)
+    }
+    const progressPatch = rawProgress !== undefined ? { progress: rawProgress } : {}
+    switch (event.status) {
+      case 'queued':
+        setNodeStatus(event.nodeId, 'queued', progressPatch)
+        break
+      case 'running':
+        setNodeStatus(event.nodeId, 'running', progressPatch)
+        break
+      case 'succeeded':
+        setNodeStatus(event.nodeId, 'success', rawProgress !== undefined ? progressPatch : { progress: 100 })
+        break
+      case 'failed':
+        setNodeStatus(event.nodeId, 'error', {
+          ...progressPatch,
+          lastError: event.message || '任务执行失败',
+        })
+        break
+      default:
+        break
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!authToken) return
+    const unsubscribe = subscribeTaskProgress({
+      token: authToken,
+      onEvent: handleTaskProgress,
+      onError: (err) => console.error('task progress stream error', err),
+    })
+    return () => {
+      unsubscribe()
+    }
+  }, [authToken, handleTaskProgress])
+
+  useEffect(() => {
+    // initial: no local restore, rely on explicit load from server via UI
+    setTimeout(() => rf.fitView?.({ padding: 0.2 }), 50)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  const onInit = useCallback(() => {
+    rf.fitView?.({ padding: 0.2 })
+    // 默认缩小 4 倍（更大全局视野），受 min/maxZoom 限制
+    requestAnimationFrame(() => {
+      const afterFit = rf.getViewport?.().zoom ?? 1
+      const targetZoom = Math.max(Math.min(afterFit * DEFAULT_ZOOM_MULTIPLIER, MAX_ZOOM), MIN_ZOOM)
+      rf.zoomTo?.(targetZoom, { duration: 0 })
+    })
+  }, [rf])
+
+  const onDragOver = useCallback((evt: React.DragEvent) => {
+    evt.preventDefault()
+    evt.dataTransfer.dropEffect = 'move'
+  }, [])
+
+  const onDrop = useCallback((evt: React.DragEvent) => {
+    evt.preventDefault()
+    const tplName = evt.dataTransfer.getData('application/tap-template')
+    const rfdata = evt.dataTransfer.getData('application/reactflow')
+    const flowRef = evt.dataTransfer.getData('application/tapflow')
+    const pos = rf.screenToFlowPosition({ x: evt.clientX, y: evt.clientY })
+    if (tplName) {
+      applyTemplateAt(tplName, pos)
+      return
+    }
+    if (flowRef) {
+      try {
+        const ref = JSON.parse(flowRef) as { id: string; name: string }
+        useRFStore.setState((s) => {
+          const id = `n${s.nextId}`
+          const node = { id, type: 'taskNode' as const, position: pos, data: { label: ref.name, kind: 'subflow', subflowRef: ref.id } }
+          return { nodes: [...s.nodes, node], nextId: s.nextId + 1 }
+        })
+      } catch {}
+      return
+    }
+    if (rfdata) {
+      const data = JSON.parse(rfdata) as { type: string; label?: string; kind?: string }
+      // create node via store but place at computed position
+      useRFStore.setState((s) => {
+        const id = `${uuid()}${s.nextId}`
+        const node = {
+          id,
+          type: data.type as any,
+          position: pos,
+          data: { label: data.label ?? data.type, kind: data.kind },
+        }
+        return { nodes: [...s.nodes, node], nextId: s.nextId + 1 }
+      })
+    }
+  }, [rf])
+
+  const createsCycle = useCallback((proposed: { source?: string|null; target?: string|null }) => {
+    const sId = proposed.source
+    const tId = proposed.target
+    if (!sId || !tId) return false
+    // Align with runner: ignore dangling edges that reference non-existent nodes
+    const nodeIds = new Set(nodes.map(n => n.id))
+    if (!nodeIds.has(sId) || !nodeIds.has(tId)) return false
+
+    // Build adjacency including proposed edge
+    const adj = new Map<string, string[]>()
+    nodes.forEach(n => adj.set(n.id, []))
+    edges.forEach(e => {
+      if (!e.source || !e.target) return
+      if (!nodeIds.has(e.source) || !nodeIds.has(e.target)) return
+      adj.get(e.source)!.push(e.target)
+    })
+    adj.get(sId)!.push(tId)
+    // DFS from target to see if we can reach source
+    const seen = new Set<string>()
+    const stack = [tId]
+    while (stack.length) {
+      const u = stack.pop()!
+      if (u === sId) return true
+      if (seen.has(u)) continue
+      seen.add(u)
+      for (const v of adj.get(u) || []) stack.push(v)
+    }
+    return false
+  }, [nodes, edges])
+
+  const onConnectStart = useCallback((_evt: any, params: { nodeId?: string|null; handleId?: string|null; handleType?: 'source'|'target' }) => {
+    didConnectRef.current = false
+    const h = params.handleId || ''
+    // if source handle like out-image -> type=image
+    if (params.handleType === 'source' && h.startsWith('out-')) {
+      setConnectingType(h.slice(4))
+    } else if (params.handleType === 'target' && h.startsWith('in-')) {
+      setConnectingType(h.slice(3))
+    } else {
+      setConnectingType(null)
+    }
+
+    // 记录从哪个节点的哪个端口开始连接，用于松手后弹出插入菜单
+    if (params.handleType === 'source' && params.nodeId) {
+      connectFromRef.current = { nodeId: params.nodeId, handleId: params.handleId || null }
+    } else {
+      connectFromRef.current = null
+    }
+  }, [nodes])
+
+  const SNAP_DISTANCE = 96
+  const NODE_SNAP_DISTANCE = 200
+  const MIN_ZOOM = 0.02 // 允许比默认多缩小约 6 倍（默认 0.1）
+  const MAX_ZOOM = 2 // 恢复更保守的放大上限
+  const DEFAULT_ZOOM_MULTIPLIER = 0.8 // 默认视图相对 fitView 再缩小 4 倍
+
+  const onConnectEnd = useCallback((_evt: any) => {
+    const from = connectFromRef.current
+
+    // Auto-snap to nearest compatible target handle / node
+    const autoSnap = () => {
+      if (!from) return false
+
+      const tryConnectWithHandle = (handleEl: HTMLElement | null) => {
+        if (!handleEl) return false
+        const targetHandle = handleEl.getAttribute('data-handleid') || handleEl.getAttribute('id') || undefined
+        const targetNodeId =
+          (handleEl.getAttribute('data-nodeid') || undefined) ||
+         (handleEl.closest('.react-flow__node') as HTMLElement | null)?.getAttribute('data-id') ||
+         undefined
+       if (!targetHandle || !targetNodeId) return false
+
+        const sourceNodeId = from.nodeId
+        const sourceHandleId = from.handleId || 'out-any'
+
+        const sNode = nodes.find(n => n.id === sourceNodeId)
+        const tNode = nodes.find(n => n.id === targetNodeId)
+        if (!sNode || !tNode) return false
+
+        if (sourceNodeId === targetNodeId) return false
+        if (edges.some(e => e.source === sourceNodeId && e.target === targetNodeId)) return false
+        if (createsCycle({ source: sourceNodeId, target: targetNodeId })) return false
+        const sKind = (sNode.data as any)?.kind
+        const tKind = (tNode.data as any)?.kind
+        if (!isValidEdgeByType(sKind, tKind)) return false
+        if (isImageKind(sKind) && isImageKind(tKind)) {
+          const targetModel = (tNode.data as any)?.imageModel as string | undefined
+          if (!isImageEditModel(targetModel)) {
+            const reason = targetModel
+              ? '该节点当前模型不支持图片编辑，请切换至支持图片编辑的模型（如 Nano Banana 系列）'
+              : '请先为目标节点选择支持图片编辑的模型'
+            lastReason.current = reason
+            toast(reason, 'warning')
+            return false
+          }
+        }
+
+        handleConnect({
+          source: sourceNodeId,
+          sourceHandle: sourceHandleId,
+          target: targetNodeId,
+          targetHandle,
+        })
+        return true
+      }
+
+      const pickHandleForNode = (nodeEl: HTMLElement | null) => {
+        if (!nodeEl) return null
+        const handlesInNode = Array.from(
+          nodeEl.querySelectorAll('.tc-handle.react-flow__handle-target, .react-flow__handle-target')
+        ) as HTMLElement[]
+        if (!handlesInNode.length) return null
+        if (!connectingType) return handlesInNode[0]
+        const exact = handlesInNode.find(el => (el.getAttribute('data-handle-type') || '') === connectingType)
+        if (exact) return exact
+        const anyHandle = handlesInNode.find(el => {
+          const type = el.getAttribute('data-handle-type')
+          return !type || type === 'any'
+        })
+        return anyHandle || handlesInNode[0]
+      }
+
+      const tryConnectViaNode = (nodeEl: HTMLElement | null) => {
+        if (!nodeEl) return false
+        const handleEl = pickHandleForNode(nodeEl)
+        if (!handleEl) return false
+        return tryConnectWithHandle(handleEl)
+      }
+
+      let touched = false
+      const hoveredElement = document.elementFromPoint(mouse.x, mouse.y) as HTMLElement | null
+      if (hoveredElement) {
+        touched = true
+        const hoveredHandle = hoveredElement.closest('.tc-handle.react-flow__handle-target') as HTMLElement | null
+        if (tryConnectWithHandle(hoveredHandle)) return true
+        const hoveredNode = hoveredElement.closest('.react-flow__node') as HTMLElement | null
+        if (tryConnectViaNode(hoveredNode)) return true
+      }
+
+      const handles = Array.from(document.querySelectorAll('.tc-handle.react-flow__handle-target')) as HTMLElement[]
+      if (!handles.length) return touched
+
+      let best: { el: HTMLElement; dist: number } | null = null
+      for (const el of handles) {
+        const rect = el.getBoundingClientRect()
+        const cx = rect.left + rect.width / 2
+        const cy = rect.top + rect.height / 2
+        const dist = Math.hypot(cx - mouse.x, cy - mouse.y)
+        if (dist > SNAP_DISTANCE) continue
+        if (!best || dist < best.dist) best = { el, dist }
+      }
+      if (!best) {
+        // Fallback: pick globally最近 compatible handle even超出 SNAP_DISTANCE
+        for (const el of handles) {
+          const rect = el.getBoundingClientRect()
+          const cx = rect.left + rect.width / 2
+          const cy = rect.top + rect.height / 2
+          const dist = Math.hypot(cx - mouse.x, cy - mouse.y)
+          if (!best || dist < best.dist) best = { el, dist }
+        }
+      }
+      // If still not found, try snapping to the nearest node body
+      if (!best) {
+        const nodeEls = Array.from(document.querySelectorAll('.react-flow__node')) as HTMLElement[]
+        let bestNode: { el: HTMLElement; dist: number } | null = null
+        for (const el of nodeEls) {
+          const nodeId = el.getAttribute('data-id')
+          if (!nodeId || nodeId === from.nodeId) continue
+          const rect = el.getBoundingClientRect()
+          const dx = Math.max(rect.left - mouse.x, 0, mouse.x - rect.right)
+          const dy = Math.max(rect.top - mouse.y, 0, mouse.y - rect.bottom)
+          const dist = Math.hypot(dx, dy)
+          if (dist > NODE_SNAP_DISTANCE && !(mouse.x >= rect.left && mouse.x <= rect.right && mouse.y >= rect.top && mouse.y <= rect.bottom)) continue
+          if (!bestNode || dist < bestNode.dist) bestNode = { el, dist }
+        }
+        if (bestNode) {
+          touched = true
+          if (tryConnectViaNode(bestNode.el)) {
+            return true
+          }
+        }
+      }
+      if (!best) return touched
+
+      return tryConnectWithHandle(best.el)
+    }
+
+    if (!didConnectRef.current && from) {
+      const snapped = autoSnap()
+      if (!snapped) {
+        // 从 text 节点拖出并松手在空白处：打开插入菜单
+        useInsertMenuStore.getState().openMenu({
+          x: mouse.x,
+          y: mouse.y,
+          fromNodeId: from.nodeId,
+          fromHandle: from.handleId || 'out-any',
+        })
+      }
+    }
+    setConnectingType(null)
+    lastReason.current = null
+    connectFromRef.current = null
+    didConnectRef.current = false
+  }, [connectingType, mouse.x, mouse.y])
+
+  // removed pane mouse handlers (not supported by current reactflow typings). Root listeners are used instead.
+
+  const onPaneContextMenu = useCallback((evt: React.MouseEvent) => {
+    evt.preventDefault()
+    if (suppressContextMenuRef.current) {
+      suppressContextMenuRef.current = false
+      return
+    }
+    setMenu({ show: true, x: evt.clientX, y: evt.clientY, type: 'canvas' })
+  }, [])
+
+  const onPaneClick = useCallback(() => {
+    tapConnectSourceRef.current = null
+  }, [])
+
+  const onNodeContextMenu = useCallback((evt: React.MouseEvent, node: any) => {
+    evt.preventDefault()
+    if (suppressContextMenuRef.current) {
+      suppressContextMenuRef.current = false
+      return
+    }
+    setMenu({ show: true, x: evt.clientX, y: evt.clientY, type: 'node', id: node.id })
+  }, [])
+
+  const onEdgeContextMenu = useCallback((evt: React.MouseEvent, edge: any) => {
+    evt.preventDefault()
+    if (suppressContextMenuRef.current) {
+      suppressContextMenuRef.current = false
+      return
+    }
+    setMenu({ show: true, x: evt.clientX, y: evt.clientY, type: 'edge', id: edge.id })
+  }, [])
+
+  const [viewport, setViewport] = useState<{ x: number; y: number; zoom: number }>(() => rf.getViewport?.() || { x: 0, y: 0, zoom: 1 })
+  const flowToScreen = useCallback((p: { x: number; y: number }) => ({ x: p.x * viewport.zoom + viewport.x, y: p.y * viewport.zoom + viewport.y }), [viewport.x, viewport.y, viewport.zoom])
+  const screenToFlow = useCallback((p: { x: number; y: number }) => rf.screenToFlowPosition ? rf.screenToFlowPosition(p) : p, [rf])
+
+  const onNodeDragStart = useCallback(() => setDragging(true), [])
+  const onNodeDrag = useCallback((_evt: any, node: any) => {
+    // simple align guides to other nodes centers
+    const threshold = 5
+    let vx: number | undefined
+    let hy: number | undefined
+    for (const n of nodes) {
+      if (n.id === node.id) continue
+      if (Math.abs(n.position.x - node.position.x) <= threshold) vx = n.position.x
+      if (Math.abs(n.position.y - node.position.y) <= threshold) hy = n.position.y
+    }
+    setGuides({ vx, hy })
+
+    // If dragging IO summary nodes in focus mode, persist relative position into group node data
+    if (node?.type === 'ioNode' && (node as any)?.parentNode) {
+      const groupId = (node as any).parentNode as string
+      const isIn = (node?.data as any)?.kind === 'io-in'
+      const ioSize = { w: 96, h: 28 }
+      const grp = useRFStore.getState().nodes.find(n => n.id === groupId)
+      if (grp) {
+        const gW = (grp as any).width || (grp.style as any)?.width || 240
+        const gH = (grp as any).height || (grp.style as any)?.height || 160
+        const clamp = (v: number, min: number, max: number) => Math.max(min, Math.min(max, v))
+        const rel = { x: clamp(node.position.x, 0, Math.max(0, gW - ioSize.w)), y: clamp(node.position.y, 0, Math.max(0, gH - ioSize.h)) }
+        useRFStore.setState(s => ({
+          nodes: s.nodes.map(n => n.id === groupId ? { ...n, data: { ...(n.data||{}), [isIn ? 'ioInPos' : 'ioOutPos']: rel } } : n)
+        }))
+      }
+    }
+  }, [nodes])
+
+  const onNodeDragStop = useCallback(() => {
+    setGuides(null)
+    setDragging(false)
+  }, [])
+
+  // Note: auto-fit group size is disabled to avoid update loops in React Flow store; rely on NodeResizer + manual layout
+
+  const handleNodesChange = useCallback((changes: any[]) => {
+    const threshold = 6
+    const xs = nodes.map(n => n.position.x)
+    const ys = nodes.map(n => n.position.y)
+    const snapped = changes.map((ch) => {
+      if (ch.type === 'position' && ch.position) {
+        // try snap x
+        let sx = ch.position.x
+        let sy = ch.position.y
+        let foundX = false
+        let foundY = false
+        for (const x of xs) { if (Math.abs(x - sx) <= threshold) { sx = x; foundX = true; break } }
+        for (const y of ys) { if (Math.abs(y - sy) <= threshold) { sy = y; foundY = true; break } }
+        return { ...ch, position: { x: sx, y: sy } }
+      }
+      return ch
+    })
+    onNodesChange(snapped)
+  }, [nodes, onNodesChange])
+
+  const lastReason = React.useRef<string | null>(null)
+  const connectFromRef = useRef<{ nodeId: string; handleId: string | null } | null>(null)
+  const didConnectRef = useRef(false)
+  const tapConnectSourceRef = useRef<{ nodeId: string } | null>(null)
+  const suppressContextMenuRef = useRef(false)
+  const rightDragRef = useRef<{ startX: number; startY: number } | null>(null)
+
+  useEffect(() => {
+    const hasNode = (id?: string | null) => !!id && nodes.some(n => n.id === id)
+    if (tapConnectSourceRef.current && !hasNode(tapConnectSourceRef.current.nodeId)) {
+      tapConnectSourceRef.current = null
+    }
+    if (connectFromRef.current && !hasNode(connectFromRef.current.nodeId)) {
+      connectFromRef.current = null
+      setConnectingType(null)
+    }
+  }, [nodes])
+
+  const handleConnect = useCallback((c: any) => {
+    lastReason.current = null
+    didConnectRef.current = true
+    onConnect(c)
+  }, [onConnect])
+
+  const pickDefaultSourceHandle = useCallback((kind?: string | null) => {
+    if (!kind) return 'out-any'
+    const k = kind.toLowerCase()
+    if (k === 'image' || k === 'texttoimage') return 'out-image'
+    if (k === 'composevideo' || k === 'video' || k === 'storyboard') return 'out-video'
+    if (k === 'tts' || k === 'audio') return 'out-audio'
+    if (k === 'subtitlealign' || k === 'subtitle') return 'out-subtitle'
+    if (k === 'character') return 'out-character'
+    return 'out-any'
+  }, [])
+
+  const pickDefaultTargetHandle = useCallback((targetKind?: string | null, sourceKind?: string | null) => {
+    const tk = (targetKind || '').toLowerCase()
+    const sk = (sourceKind || '').toLowerCase()
+    if (tk === 'composevideo' || tk === 'video' || tk === 'storyboard') {
+      if (sk === 'image' || sk === 'texttoimage') return 'in-image'
+      if (sk === 'character') return 'in-character'
+      if (sk === 'tts' || sk === 'audio') return 'in-audio'
+      if (sk === 'subtitlealign' || sk === 'subtitle') return 'in-subtitle'
+      return 'in-video'
+    }
+    if (tk === 'image' || tk === 'texttoimage') return 'in-image'
+    if (tk === 'tts' || tk === 'audio') return 'in-audio'
+    if (tk === 'subtitlealign' || tk === 'subtitle') return 'in-subtitle'
+    if (tk === 'character') return 'in-character'
+    return 'in-any'
+  }, [])
+
+  const quickConnectNodes = useCallback((sourceId: string, targetId: string, opts?: { showInvalidToast?: boolean }) => {
+    const showInvalidToast = opts?.showInvalidToast !== false
+    if (sourceId === targetId) {
+      if (showInvalidToast) toast('不能连接到自身', 'warning')
+      return false
+    }
+    const sourceNode = nodes.find(n => n.id === sourceId)
+    const targetNode = nodes.find(n => n.id === targetId)
+    if (!sourceNode || !targetNode) {
+      tapConnectSourceRef.current = null
+      setConnectingType(null)
+      return false
+    }
+    if (edges.some(e => e.source === sourceId && e.target === targetId)) {
+      if (showInvalidToast) toast('节点之间已存在连接', 'info')
+      return false
+    }
+    if (createsCycle({ source: sourceId, target: targetId })) {
+      return false
+    }
+    const sKind = (sourceNode.data as any)?.kind
+    const tKind = (targetNode.data as any)?.kind
+    if (!isValidEdgeByType(sKind, tKind)) {
+      if (showInvalidToast) toast('当前两种节点类型不支持直连', 'warning')
+      return false
+    }
+    if (isImageKind(sKind) && isImageKind(tKind)) {
+      const targetModel = (targetNode.data as any)?.imageModel as string | undefined
+      if (!isImageEditModel(targetModel)) {
+        const reason = targetModel
+          ? '目标节点的模型不支持图片编辑，请切换至支持的模型后再连线'
+          : '请先为目标节点选择支持图片编辑的模型'
+        if (showInvalidToast) toast(reason, 'warning')
+        return false
+      }
+    }
+
+    handleConnect({
+      source: sourceId,
+      sourceHandle: pickDefaultSourceHandle(sKind),
+      target: targetId,
+      targetHandle: pickDefaultTargetHandle(tKind, sKind),
+    })
+    return true
+  }, [createsCycle, edges, handleConnect, nodes, pickDefaultSourceHandle, pickDefaultTargetHandle])
+
+  const onNodeClick = useCallback((_evt: React.MouseEvent, node: any) => {
+    if (!node?.id) return
+    const pending = tapConnectSourceRef.current
+    if (pending?.nodeId === node.id) {
+      tapConnectSourceRef.current = null
+      return
+    }
+    if (pending && pending.nodeId !== node.id) {
+      quickConnectNodes(pending.nodeId, node.id, { showInvalidToast: false })
+      tapConnectSourceRef.current = null
+      setConnectingType(null)
+      return
+    }
+    tapConnectSourceRef.current = { nodeId: node.id }
+  }, [quickConnectNodes])
+  // MiniMap drag-to-pan and smart click
+  const minimapDragRef = useRef<{ el: HTMLElement; rect: DOMRect; startPos: { x: number; y: number } }|null>(null)
+  const minimapClickRef = useRef<{ downTime: number; startPos: { x: number; y: number } }|null>(null)
+
+  // Group overlay computation
+  const selectedNodes = nodes.filter(n=>n.selected)
+  const hasGroupNodeSelected = selectedNodes.some(n => (n as any).type === 'groupNode')
+  const parentIds = new Set(selectedNodes.map(n => (n.parentNode as string) || ''))
+  const allInsideSameGroup = selectedNodes.length > 1 && !parentIds.has('') && parentIds.size === 1
+  // Only show pre-group overlay for root-level multi-selection (not when a group is already formed or group node selected)
+  const showPreGroupOverlay = selectedNodes.length > 1 && !hasGroupNodeSelected && !allInsideSameGroup
+  // legacy group match no longer used (compound nodes now)
+  const groups = useRFStore(s => s.groups)
+  const defaultW = 180, defaultH = 96
+  const normalizeKindForRect = (kind: unknown) => String(kind || '').toLowerCase().replace(/[^a-z0-9]/g, '')
+  const parseNumericStyle = (v: unknown) => {
+    if (typeof v === 'number' && Number.isFinite(v)) return v
+    if (typeof v === 'string') {
+      const n = Number.parseFloat(v)
+      if (Number.isFinite(n)) return n
+    }
+    return undefined
+  }
+  const getNodeRectSize = (n: any) => {
+    const kind = normalizeKindForRect(n?.data?.kind)
+    const w =
+      (typeof n?.width === 'number' && Number.isFinite(n.width) ? n.width : undefined) ??
+      parseNumericStyle(n?.style?.width) ??
+      defaultW
+    const h =
+      (typeof n?.height === 'number' && Number.isFinite(n.height) ? n.height : undefined) ??
+      parseNumericStyle(n?.style?.height) ??
+      defaultH
+    return { w, h }
+  }
+  const nodeByIdForRect = useMemo(() => new Map(nodes.map(n => [n.id, n] as const)), [nodes])
+  const getNodeAbsPos = useCallback((n: any): { x: number; y: number } => {
+    const visiting = new Set<string>()
+    const resolve = (node: any): { x: number; y: number } => {
+      const id = String(node?.id || '')
+      if (id) {
+        if (visiting.has(id)) return { x: node?.position?.x || 0, y: node?.position?.y || 0 }
+        visiting.add(id)
+      }
+      const base = { x: node?.position?.x || 0, y: node?.position?.y || 0 }
+      const parentId = node?.parentNode as string | undefined
+      if (!parentId) return base
+      const parent = nodeByIdForRect.get(parentId)
+      if (!parent) return base
+      const p = resolve(parent as any)
+      return { x: p.x + base.x, y: p.y + base.y }
+    }
+    return resolve(n)
+  }, [nodeByIdForRect])
+  // selection rect in FLOW coordinates
+  let groupRectFlow: { x: number; y: number; w: number; h: number } | null = null
+  if (showPreGroupOverlay) {
+    const abs = selectedNodes.map(n => {
+      const p = getNodeAbsPos(n as any)
+      const s = getNodeRectSize(n as any)
+      return { x: p.x, y: p.y, w: s.w, h: s.h }
+    })
+    const minX = Math.min(...abs.map(n => n.x))
+    const minY = Math.min(...abs.map(n => n.y))
+    const maxX = Math.max(...abs.map(n => n.x + n.w))
+    const maxY = Math.max(...abs.map(n => n.y + n.h))
+    const padding = 8
+    groupRectFlow = { x: minX - padding, y: minY - padding, w: (maxX - minX) + padding*2, h: (maxY - minY) + padding*2 }
+  }
+
+  // remove legacy persistent outlines: group is now a node (compound parent)
+  const groupOutlines: any[] = []
+
+  // selection partially overlaps existing groups?
+  const selectionPartialOverlaps = useMemo(() => {
+    if (selectedNodes.length < 2) return false
+    const parents = new Set(selectedNodes.map(n => n.parentNode || ''))
+    // Do not treat selection within same group as valid for grouping
+    if (!parents.has('') && parents.size === 1) return true
+    // Disallow grouping across different parents
+    return parents.size > 1
+  }, [selectedNodes])
+
+  // Apply focus filtering (group focus mode)
+  const focusFiltered = useMemo(() => {
+    if (!focusGroupId) return { nodes, edges }
+    const group = nodes.find(n => n.id === focusGroupId)
+    if (!group) return { nodes, edges }
+    const internalIds = new Set<string>([group.id, ...nodes.filter(n => n.parentNode === group.id).map(n => n.id)])
+    const internalNodes = nodes.filter(n => internalIds.has(n.id))
+    const internalEdges = edges.filter(e => internalIds.has(e.source) && internalIds.has(e.target))
+    // Build IO summary nodes and remapped edges for cross-boundary connections
+    const inCross = edges.filter(e => !internalIds.has(e.source) && internalIds.has(e.target))
+    const outCross = edges.filter(e => internalIds.has(e.source) && !internalIds.has(e.target))
+    const inferType = (e: any) => {
+      const sh = e.sourceHandle?.toString() || ''
+      const th = e.targetHandle?.toString() || ''
+      if (sh.startsWith('out-')) return sh.slice(4)
+      if (th.startsWith('in-')) return th.slice(3)
+      return 'any'
+    }
+    const typesIn = Array.from(new Set(inCross.map(inferType)))
+    const typesOut = Array.from(new Set(outCross.map(inferType)))
+    const gWidth = (group as any).width || (group.style as any)?.width || 240
+    const gHeight = (group as any).height || (group.style as any)?.height || 160
+    const inNodeId = `io-in-${group.id}`
+    const outNodeId = `io-out-${group.id}`
+    const ioNodes = [] as any[]
+    const inPos = ((group.data as any)?.ioInPos) as { x:number;y:number } | undefined
+    const outPos = ((group.data as any)?.ioOutPos) as { x:number;y:number } | undefined
+    if (inCross.length) {
+      ioNodes.push({ id: inNodeId, type: 'ioNode' as const, parentNode: group.id, draggable: true, position: inPos || { x: 8, y: 8 }, data: { kind: 'io-in', label: $('入口'), types: typesIn } })
+    }
+    if (outCross.length) {
+      const def = { x: Math.max(8, gWidth - 104), y: Math.max(8, gHeight - 36) }
+      ioNodes.push({ id: outNodeId, type: 'ioNode' as const, parentNode: group.id, draggable: true, position: outPos || def, data: { kind: 'io-out', label: $('出口'), types: typesOut } })
+    }
+    const remapEdgesIn = inCross.map((e, idx) => ({ id: `ioe-in-${idx}-${e.target}`, source: inNodeId, sourceHandle: `out-${inferType(e)}`, target: e.target, targetHandle: e.targetHandle, type: 'typed' as const, animated: true }))
+    const remapEdgesOut = outCross.map((e, idx) => ({ id: `ioe-out-${e.source}-${idx}`, source: e.source, sourceHandle: e.sourceHandle, target: outNodeId, targetHandle: `in-${inferType(e)}`, type: 'typed' as const, animated: true }))
+    return {
+      nodes: [...internalNodes, ...ioNodes],
+      edges: [...internalEdges, ...remapEdgesIn, ...remapEdgesOut],
+    }
+  }, [focusGroupId, nodes, edges])
+
+  // Edge highlight when connected to a selected node
+  const selectedIds = new Set(selectedNodes.map(n=>n.id))
+  const viewEdges = useMemo(() => {
+    const base = focusFiltered.edges
+    if (selectedIds.size === 0) return base
+    return base.map(e => {
+      const active = selectedIds.has(e.source) || selectedIds.has(e.target)
+      return active ? { ...e, style: { ...(e.style||{}), stroke: '#e5e7eb', opacity: 1 } } : { ...e, style: { ...(e.style||{}), opacity: 0.5 } }
+    })
+  }, [focusFiltered.edges, selectedIds])
+
+  // 使用多选拖拽（内置），不自定义组拖拽，避免与画布交互冲突
+
+  // 旧的宫格/水平布局已合并为“格式化”（树形，自上而下，32px 间距）
+
+  const handleInsertNodeAt = (
+    kind: 'text' | 'image' | 'video',
+    menuState: { x: number; y: number; fromNodeId?: string; fromHandle?: string | null },
+  ) => {
+    const posFlow = screenToFlow({ x: menuState.x, y: menuState.y })
+    const upstreamNode = menuState.fromNodeId
+      ? useRFStore.getState().nodes.find(n => n.id === menuState.fromNodeId)
+      : undefined
+    const upstreamPrompt = upstreamNode ? ((upstreamNode.data as any)?.prompt as string | undefined) : undefined
+
+    useRFStore.setState(s => {
+      const before = s.nextId
+      const id = `${uuid()}${before}`
+      let label = 'Text'
+      let nodeKind: string = 'textToImage'
+      if (kind === 'image') {
+        label = 'Image'
+        nodeKind = 'image'
+      } else if (kind === 'video') {
+        label = 'Video'
+        nodeKind = 'composeVideo'
+      }
+      const data: any = { label, kind: nodeKind }
+      if (upstreamPrompt) data.prompt = upstreamPrompt
+
+      const node = { id, type: 'taskNode' as const, position: posFlow, data }
+
+      let edgesNext = s.edges
+      if (menuState.fromNodeId) {
+        const edgeId = `e-${menuState.fromNodeId}-${id}-${Date.now().toString(36)}`
+        const targetHandle = kind === 'image' || kind === 'video' ? 'in-image' : 'in-any'
+        const edge: any = {
+          id: edgeId,
+          source: menuState.fromNodeId,
+          target: id,
+          sourceHandle: menuState.fromHandle || 'out-any',
+          targetHandle,
+          type: (edgeRoute === 'orth' ? 'orth' : 'typed') as any,
+          animated: true,
+        }
+        edgesNext = [...edgesNext, edge]
+      }
+
+      return { nodes: [...s.nodes, node], edges: edgesNext, nextId: before + 1 }
+    })
+
+    closeInsertMenu()
+  }
+
+  // Find the nearest node to a click position in minimap
+  const findNearestNode = useCallback((clickX: number, clickY: number, minimapRect: DOMRect) => {
+    const defaultW = 180, defaultH = 96
+    if (nodes.length === 0) return null
+
+    // Convert click position to world coordinates
+    const rx = Math.max(0, Math.min(1, clickX / minimapRect.width))
+    const ry = Math.max(0, Math.min(1, clickY / minimapRect.height))
+
+    const minX = Math.min(...nodes.map(n => n.position.x))
+    const minY = Math.min(...nodes.map(n => n.position.y))
+    const maxX = Math.max(...nodes.map(n => n.position.x + (((n as any).width) || defaultW)))
+    const maxY = Math.max(...nodes.map(n => n.position.y + (((n as any).height) || defaultH)))
+    const worldX = minX + rx * (maxX - minX)
+    const worldY = minY + ry * (maxY - minY)
+
+    // Find nearest node
+    let nearestNode = null
+    let minDistance = Infinity
+
+    for (const node of nodes) {
+      const nodeW = ((node as any).width) || defaultW
+      const nodeH = ((node as any).height) || defaultH
+      const nodeCenterX = node.position.x + nodeW / 2
+      const nodeCenterY = node.position.y + nodeH / 2
+
+      const distance = Math.sqrt(Math.pow(worldX - nodeCenterX, 2) + Math.pow(worldY - nodeCenterY, 2))
+
+      if (distance < minDistance) {
+        minDistance = distance
+        nearestNode = node
+      }
+    }
+
+    // Only return node if click is reasonably close (within 30% of minimap dimensions)
+    const threshold = Math.min(minimapRect.width, minimapRect.height) * 0.3
+    const clickThreshold = (threshold / minimapRect.width) * (maxX - minX)
+
+    return minDistance <= clickThreshold ? nearestNode : null
+  }, [nodes])
+
+  const handleRootClick = useCallback((e: React.MouseEvent) => {
+    const el = (e.target as HTMLElement).closest('.react-flow__minimap') as HTMLElement | null
+    if (!el) return
+
+    const rect = el.getBoundingClientRect()
+    const clickX = e.clientX - rect.left
+    const clickY = e.clientY - rect.top
+
+    // Check if this was a quick click (not a drag)
+    if (minimapClickRef.current) {
+      const clickDuration = Date.now() - minimapClickRef.current.downTime
+      const dragDistance = Math.sqrt(
+        Math.pow(clickX - minimapClickRef.current.startPos.x, 2) +
+        Math.pow(clickY - minimapClickRef.current.startPos.y, 2)
+      )
+
+      // If click was quick and minimal movement, treat as smart click
+      if (clickDuration < 200 && dragDistance < 5) {
+        const nearestNode = findNearestNode(clickX, clickY, rect)
+
+        if (nearestNode) {
+          // Select the node and center view on it
+          useRFStore.setState(s => ({
+            nodes: s.nodes.map(n => ({
+              ...n,
+              selected: n.id === nearestNode.id
+            }))
+          }))
+
+          const nodeW = ((nearestNode as any).width) || 180
+          const nodeH = ((nearestNode as any).height) || 96
+          const nodeCenterX = nearestNode.position.x + nodeW / 2
+          const nodeCenterY = nearestNode.position.y + nodeH / 2
+
+          rf.setCenter?.(nodeCenterX, nodeCenterY, { zoom: viewport.zoom || 1, duration: 300 })
+        } else {
+          // No node near click, treat as normal view centering
+          const rx = Math.max(0, Math.min(1, clickX / rect.width))
+          const ry = Math.max(0, Math.min(1, clickY / rect.height))
+          const defaultW = 180, defaultH = 96
+          const minX = Math.min(...nodes.map(n => n.position.x))
+          const minY = Math.min(...nodes.map(n => n.position.y))
+          const maxX = Math.max(...nodes.map(n => n.position.x + (((n as any).width) || defaultW)))
+          const maxY = Math.max(...nodes.map(n => n.position.y + (((n as any).height) || defaultH)))
+          const worldX = minX + rx * (maxX - minX)
+          const worldY = minY + ry * (maxY - minY)
+          const z = viewport.zoom || 1
+          rf.setCenter?.(worldX, worldY, { zoom: z, duration: 200 })
+        }
+      }
+    }
+
+    minimapClickRef.current = null
+    e.stopPropagation()
+    e.preventDefault()
+  }, [nodes, rf, viewport.zoom, findNearestNode])
+
+  const handleRootMouseDown = useCallback((e: React.MouseEvent) => {
+    const el = (e.target as HTMLElement).closest('.react-flow__minimap') as HTMLElement | null
+    if (!el) return
+
+    const rect = el.getBoundingClientRect()
+    const clickX = e.clientX - rect.left
+    const clickY = e.clientY - rect.top
+
+    // Record click info for distinguishing click vs drag
+    minimapClickRef.current = {
+      downTime: Date.now(),
+      startPos: { x: clickX, y: clickY }
+    }
+
+    // Setup drag reference for pan functionality
+    minimapDragRef.current = { el, rect, startPos: { x: clickX, y: clickY } }
+  }, [])
+
+  // Right-button drag: use as pan gesture and suppress context menu when dragging.
+  useEffect(() => {
+    const threshold = 6
+    const onMove = (ev: MouseEvent) => {
+      if (!rightDragRef.current) return
+      const dx = ev.clientX - rightDragRef.current.startX
+      const dy = ev.clientY - rightDragRef.current.startY
+      if (Math.hypot(dx, dy) >= threshold) {
+        suppressContextMenuRef.current = true
+      }
+    }
+    const onUp = () => {
+      rightDragRef.current = null
+    }
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+    return () => {
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+    }
+  }, [])
+
+  useEffect(() => {
+    const onMove = (ev: MouseEvent) => {
+      if (!minimapDragRef.current) return
+      const rect = minimapDragRef.current.rect
+      const cx = ev.clientX - rect.left
+      const cy = ev.clientY - rect.top
+      const rx = Math.max(0, Math.min(1, cx / rect.width))
+      const ry = Math.max(0, Math.min(1, cy / rect.height))
+      const defaultW = 180, defaultH = 96
+      if (nodes.length === 0) return
+      const minX = Math.min(...nodes.map(n => n.position.x))
+      const minY = Math.min(...nodes.map(n => n.position.y))
+      const maxX = Math.max(...nodes.map(n => n.position.x + (((n as any).width) || defaultW)))
+      const maxY = Math.max(...nodes.map(n => n.position.y + (((n as any).height) || defaultH)))
+      const worldX = minX + rx * (maxX - minX)
+      const worldY = minY + ry * (maxY - minY)
+      const z = viewport.zoom || 1
+      rf.setCenter?.(worldX, worldY, { zoom: z, duration: 0 })
+    }
+    const onUp = () => { minimapDragRef.current = null }
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+    return () => { window.removeEventListener('mousemove', onMove); window.removeEventListener('mouseup', onUp) }
+  }, [nodes, rf, viewport.zoom])
+
+  // Share/view-only: format the whole graph once after initial load, and avoid selection side effects.
+  useEffect(() => {
+    if (!viewOnly) {
+      viewOnlyFormattedOnceRef.current = false
+      return
+    }
+    if (viewOnlyFormattedOnceRef.current) return
+    if (!nodes.length) return
+    viewOnlyFormattedOnceRef.current = true
+    useRFStore.getState().autoLayoutAllDagVertical()
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        rf.fitView?.({ padding: 0.2, duration: 250 })
+      })
+    })
+  }, [nodes.length, rf, viewOnly])
+
+  useEffect(() => {
+    if (!viewOnly) return
+    const anySelected = nodes.some((n: any) => !!n?.selected) || edges.some((e: any) => !!e?.selected)
+    if (!anySelected) return
+    useRFStore.setState((s) => ({
+      nodes: s.nodes.map((n: any) => (n?.selected ? { ...n, selected: false } : n)),
+      edges: s.edges.map((e: any) => (e?.selected ? { ...e, selected: false } : e)),
+    }))
+  }, [edges, nodes, viewOnly])
+
+  // 当研究助手打开时，对当前画布做一次垂直树形布局并聚焦最新节点
+  useEffect(() => {
+    if (viewOnly) return
+    if (!langGraphChatOpen) return
+    const { autoLayoutAllDagVertical } = useRFStore.getState()
+    autoLayoutAllDagVertical()
+    requestAnimationFrame(() => {
+      const { nodes: updatedNodes } = useRFStore.getState()
+      const latest = [...updatedNodes].slice(-1)[0]
+      if (!latest) return
+      const nodeW = ((latest as any).width) || ((latest as any).style?.width) || 220
+      const nodeH = ((latest as any).height) || ((latest as any).style?.height) || 120
+      const centerX = latest.position.x + nodeW / 2
+      const centerY = latest.position.y + nodeH / 2
+      useRFStore.setState(s => ({
+        nodes: s.nodes.map(n => ({ ...n, selected: n.id === latest.id })),
+      }))
+      const z = rf.getViewport?.().zoom || 1
+      rf.setCenter?.(centerX, centerY, { zoom: z, duration: 300 })
+    })
+  }, [langGraphChatOpen, rf, viewOnly])
+
+
+  return (
+    <div
+      style={{ height: '100%', width: '100%', position: 'relative' }}
+      data-connecting={connectingType || ''}
+      data-connecting-active={connectingType ? 'true' : 'false'}
+      data-dragging={dragging ? 'true' : 'false'}
+      onMouseMove={(e) => { if (connectingType) setMouse({ x: e.clientX, y: e.clientY }) }}
+      onDrop={viewOnly ? undefined : onDrop}
+      onDragOver={viewOnly ? undefined : onDragOver}
+      onClick={viewOnly ? undefined : handleRootClick}
+      onMouseDown={viewOnly ? undefined : (e) => {
+        if (e.button === 2) {
+          rightDragRef.current = { startX: e.clientX, startY: e.clientY }
+        }
+        handleRootMouseDown(e)
+      }}
+      onDoubleClick={(e) => {
+        if (viewOnly) return
+        // double-click blank to go up one level in focus mode
+        const target = e.target as HTMLElement
+        if (!target.closest('.react-flow__node') && focusGroupId) {
+          exitGroupFocus()
+          setTimeout(() => rf.fitView?.({ padding: 0.2 }), 50)
+        }
+      }}
+      onKeyDown={(e) => {
+        if (viewOnly) return
+        // 处理键盘删除事件 - 检查是否在输入框中
+        function isTextInputElement(target: EventTarget | null) {
+          if (!(target instanceof HTMLElement)) return false
+          const tagName = target.tagName
+          if (tagName === 'INPUT' || tagName === 'TEXTAREA') return true
+          if (target.getAttribute('contenteditable') === 'true') return true
+          if (target.closest('input') || target.closest('textarea')) return true
+          if (target.closest('[contenteditable="true"]')) return true
+          return false
+        }
+
+        const focusTarget = document.activeElement as HTMLElement | null
+        const isTextInput = isTextInputElement(e.target) || isTextInputElement(focusTarget)
+
+        if ((e.key === 'Delete' || e.key === 'Backspace') && !isTextInput) {
+          e.preventDefault()
+          useRFStore.getState().removeSelected()
+        }
+      }}
+      tabIndex={0} // 使div可以接收键盘事件
+    >
+      <ReactFlow
+        nodes={focusFiltered.nodes}
+        edges={viewEdges}
+        onNodesChange={viewOnly ? undefined : handleNodesChange}
+        onEdgesChange={viewOnly ? undefined : onEdgesChange}
+        onConnect={viewOnly ? undefined : handleConnect}
+        onConnectStart={viewOnly ? undefined : onConnectStart}
+        onConnectEnd={viewOnly ? undefined : onConnectEnd}
+        onNodeDragStart={viewOnly ? undefined : onNodeDragStart}
+        onPaneContextMenu={viewOnly ? undefined : onPaneContextMenu}
+        onPaneClick={viewOnly ? undefined : onPaneClick}
+        onNodeContextMenu={viewOnly ? undefined : onNodeContextMenu}
+        onEdgeContextMenu={viewOnly ? undefined : onEdgeContextMenu}
+        onNodeDrag={viewOnly ? undefined : onNodeDrag}
+        onNodeDragStop={viewOnly ? undefined : onNodeDragStop}
+        onNodeClick={viewOnly ? undefined : onNodeClick}
+        onNodeDoubleClick={(_evt, node) => {
+          if (viewOnly) return
+          if (node?.type === 'groupNode') {
+            useUIStore.getState().enterGroupFocus(node.id)
+            setTimeout(() => rf.fitView?.({ padding: 0.2 }), 50)
+          }
+        }}
+
+        onMove={(_evt, vp) => setViewport(vp)}
+        nodeTypes={nodeTypes}
+        edgeTypes={edgeTypes}
+        fitView
+        onInit={onInit}
+        selectionOnDrag={!viewOnly}
+        // Edit mode: middle-button and right-button drag pan the canvas; left drag keeps selection box.
+        panOnDrag={viewOnly ? true : ([1, 2] as any)}
+        panOnScroll
+        zoomOnPinch
+        zoomOnScroll
+        minZoom={MIN_ZOOM}
+        maxZoom={MAX_ZOOM}
+        nodesDraggable={!viewOnly}
+        nodesConnectable={!viewOnly}
+        elementsSelectable={!viewOnly}
+        proOptions={{ hideAttribution: true }}
+        isValidConnection={(c) => {
+          if (viewOnly) return false
+          if (!c.source || !c.target) return false
+          if (c.source === c.target) return false
+          if (createsCycle({ source: c.source, target: c.target })) { lastReason.current = $('连接会导致环'); return false }
+          const dup = edges.some(e => e.source === c.source && e.target === c.target)
+          if (dup) { lastReason.current = $('重复连接'); return false }
+          // 不做 feature/类型校验，仅阻止自连、重复和环路
+          lastReason.current = null
+          return true
+        }}
+        snapToGrid
+        snapGrid={[16, 16]}
+        defaultEdgeOptions={{ animated: true, type: (edgeRoute === 'orth' ? 'orth' : 'typed') as any, style: { strokeWidth: 3 }, interactionWidth: 24, markerEnd: { type: MarkerType.ArrowClosed, color: edgeMarkerColor, width: 16, height: 16 } }}
+        connectionLineType={ConnectionLineType.SmoothStep}
+        connectionLineStyle={{ stroke: connectionStrokeColor, strokeWidth: 3 }}
+      >
+        <MiniMap style={{ width: 160, height: 110 }} />
+        <Controls position="bottom-left" />
+        <Background gap={16} size={1} color={backgroundGridColor} />
+      </ReactFlow>
+      {/* Focus mode breadcrumb with hierarchy */}
+      {!viewOnly && focusGroupId && (
+        <Paper withBorder shadow="sm" radius="xl" p={6} style={{ position: 'absolute', left: 12, top: 12 }}>
+          <Group gap={8} style={{ flexWrap: 'nowrap' }}>
+            {focusStack.map((gid, idx) => {
+              const n = nodes.find(nn => nn.id === gid)
+              const label = (n?.data as any)?.label || $('组')
+              const isLast = idx === focusStack.length - 1
+              return (
+                <Group key={gid} gap={6} style={{ flexWrap: 'nowrap' }}>
+                  <Button size="xs" variant={isLast ? 'filled' : 'subtle'} onClick={() => {
+                    useUIStore.setState(s => ({ focusStack: s.focusStack.slice(0, idx + 1) }))
+                    setTimeout(()=> rf.fitView?.({ padding: 0.2 }), 50)
+                  }}>{label}</Button>
+                  {!isLast && <Text size="sm" c="dimmed">/</Text>}
+                </Group>
+              )
+            })}
+            <Divider orientation="vertical" style={{ height: 16 }} />
+            <Button size="xs" variant="subtle" onClick={()=>{ exitGroupFocus(); setTimeout(()=> rf.fitView?.({ padding: 0.2 }), 50) }}>上一级</Button>
+            <Button size="xs" variant="subtle" onClick={()=>{ exitAllFocus(); setTimeout(()=> rf.fitView?.({ padding: 0.2 }), 50) }}>退出聚焦</Button>
+          </Group>
+        </Paper>
+      )}
+      {/* Empty canvas guide */}
+      {!viewOnly && nodes.length === 0 && (
+        <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', pointerEvents: 'none' }}>
+          <Paper withBorder shadow="md" p="md" style={{ pointerEvents: 'auto', background: emptyGuideBackground, color: emptyGuideTextColor }}>
+            <Stack gap={8} style={{ color: emptyGuideTextColor }}>
+              <Text c="dimmed" style={{ color: emptyGuideTextColor, opacity: 0.7 }}>{$('快速开始')}</Text>
+              <Group gap={8} style={{ flexWrap: 'nowrap' }}>
+                <Button
+                  size="sm"
+                  variant="light"
+                  onClick={() => {
+                    const sample = getQuickStartSampleFlow()
+                    load(sample)
+                    setTimeout(() => rf.fitView?.({ padding: 0.2 }), 50)
+                  }}
+                >
+                  {$('创建示例工作流')}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="subtle"
+                  onClick={() => window.open('https://jpcpk71wr7.feishu.cn/wiki/WPDAw408jiQlOxki5seccaLdn9b', '_blank', 'noopener')}
+                >
+                  {$('了解更多')}
+                </Button>
+              </Group>
+              <Text size="xs" c="dimmed" style={{ color: emptyGuideTextColor, opacity: 0.8 }}>提示：框选多个节点后按 ⌘/Ctrl+G 打组，⌘/Ctrl+Enter 一键运行。</Text>
+            </Stack>
+          </Paper>
+        </div>
+      )}
+      {/* Group visuals moved to a real group node (compound). Legacy overlays removed. */}
+      {!viewOnly && groupRectFlow && (
+        <>
+          {/* Selection outline in screen space to avoid transform artifacts */}
+          <div
+            style={{
+              position: 'absolute',
+              left: flowToScreen({ x: groupRectFlow.x, y: groupRectFlow.y }).x,
+              top: flowToScreen({ x: groupRectFlow.x, y: groupRectFlow.y }).y,
+              width: groupRectFlow.w * (viewport.zoom || 1),
+              height: groupRectFlow.h * (viewport.zoom || 1),
+              borderRadius: 12,
+              border: `1px dashed ${selectionBorderColor}`,
+              background: 'transparent',
+              pointerEvents: 'none'
+            }}
+          />
+          <Paper withBorder shadow="sm" radius="xl" className="glass" p={4} style={{ position: 'absolute', left: flowToScreen({ x: groupRectFlow.x, y: groupRectFlow.y }).x, top: flowToScreen({ x: groupRectFlow.x, y: groupRectFlow.y }).y - 36, pointerEvents: 'auto', whiteSpace: 'nowrap', overflowX: 'auto' }}>
+              <Group gap={6} style={{ flexWrap: 'nowrap' }}>
+                <Text size="xs" c="dimmed">新建组</Text>
+                <Divider orientation="vertical" style={{ height: 16 }} />
+              <Button size="xs" variant="subtle" onClick={() => formatTree()}>{$('格式化')}</Button>
+              <Button size="xs" variant="subtle" onClick={async ()=>{
+                const name = prompt('保存为资产名称：')?.trim(); if (!name) return;
+                const sel = nodes.filter(n=>n.selected)
+                const setIds = new Set(sel.map(n=>n.id))
+                const es = edges.filter(e=> setIds.has(e.source) && setIds.has(e.target))
+                const data = { nodes: sel, edges: es }
+                // 资产现在是用户级别的，不需要项目ID
+                const { createServerAsset } = await import('../api/server')
+                const { notifyAssetRefresh } = await import('../ui/assetEvents')
+                await createServerAsset({ name, data })
+                notifyAssetRefresh()
+              }}>创建资产</Button>
+              {!selectionPartialOverlaps && (
+                <Button size="xs" variant="subtle" onClick={()=>{
+                  // 直接打组为父节点
+                  useRFStore.getState().addGroupForSelection(undefined)
+                }}>打组</Button>
+              )}
+            </Group>
+          </Paper>
+        </>
+      )}
+      {guides?.vx !== undefined && (
+        <div style={{ position: 'absolute', left: flowToScreen({ x: guides.vx!, y: 0 }).x, top: 0, width: 1, height: '100%', background: 'rgba(59,130,246,.5)' }} />
+      )}
+      {guides?.hy !== undefined && (
+        <div style={{ position: 'absolute', left: 0, top: flowToScreen({ x: 0, y: guides.hy! }).y, width: '100%', height: 1, background: 'rgba(16,185,129,.5)' }} />
+      )}
+      {menu?.show && (
+        <Paper withBorder shadow="md" onMouseLeave={() => setMenu(null)} style={{ position: 'fixed', left: menu.x, top: menu.y, zIndex: 60, minWidth: 200 }}>
+          <Stack gap={4} p="xs">
+            {menu.type === 'canvas' && (
+              <>
+                <Button variant="subtle" onClick={() => { pasteFromClipboardAt(screenToFlow({ x: menu.x, y: menu.y })); setMenu(null) }}>在此粘贴</Button>
+                <Button variant="subtle" onClick={() => {
+                  const input = document.createElement('input')
+                  input.type = 'file'
+                  input.accept = '.json'
+                  input.onchange = async (e) => {
+                    const file = (e.target as HTMLInputElement).files?.[0]
+                    if (!file) return
+                    try {
+                      const text = await file.text()
+                      const data = JSON.parse(text)
+                      if (data.nodes && Array.isArray(data.nodes) && data.edges && Array.isArray(data.edges)) {
+                        const pos = screenToFlow({ x: menu.x, y: menu.y })
+                        importWorkflow(data, pos)
+                        setMenu(null)
+                      } else {
+                        alert('无效的工作流格式')
+                      }
+                    } catch (err) {
+                      alert('解析 JSON 失败: ' + (err as Error).message)
+                    }
+                  }
+                  input.click()
+                }}>导入工作流 JSON</Button>
+                <Button variant="subtle" onClick={() => { formatTree(); setMenu(null) }}>{$('格式化')}</Button>
+                <Button variant="subtle" onClick={() => { useUIStore.getState().toggleEdgeRoute(); setMenu(null) }}>切换边线（当前：{edgeRoute==='orth'?'正交':'平滑'}）</Button>
+                {focusGroupId && <Button variant="subtle" onClick={() => { exitGroupFocus(); setMenu(null); setTimeout(()=> rf.fitView?.({ padding: 0.2 }), 50) }}>上一级</Button>}
+                {focusGroupId && <Button variant="subtle" onClick={() => { useUIStore.getState().exitAllFocus(); setMenu(null); setTimeout(()=> rf.fitView?.({ padding: 0.2 }), 50) }}>退出聚焦</Button>}
+                <Divider my={2} />
+                <Button variant="subtle" onClick={() => { useRFStore.getState().addNode('taskNode', undefined, { kind: 'image', position: screenToFlow({ x: menu.x, y: menu.y }) }); setMenu(null) }}>新建图像</Button>
+                <Button variant="subtle" onClick={() => { useRFStore.getState().addNode('taskNode', undefined, { kind: 'mosaic', position: screenToFlow({ x: menu.x, y: menu.y }) }); setMenu(null) }}>新建拼图</Button>
+                <Button variant="subtle" onClick={() => { useRFStore.getState().addNode('taskNode', undefined, { kind: 'composeVideo', position: screenToFlow({ x: menu.x, y: menu.y }) }); setMenu(null) }}>新建视频</Button>
+                <Button variant="subtle" onClick={() => { useRFStore.getState().addNode('taskNode', undefined, { kind: 'character', position: screenToFlow({ x: menu.x, y: menu.y }) }); setMenu(null) }}>新建角色</Button>
+              </>
+            )}
+            {menu.type === 'node' && menu.id && (() => {
+              const target = nodes.find(n => n.id === menu.id)
+              const isGroup = target?.type === 'groupNode'
+              if (isGroup) {
+                const childIds = new Set(nodes.filter(n => n.parentNode === target!.id).map(n=>n.id))
+                return (
+                  <>
+                    <Button variant="subtle" onClick={async () => { await runFlowDag(2, useRFStore.getState, useRFStore.setState, { only: childIds }); setMenu(null) }}>运行该组</Button>
+                    <Button variant="subtle" onClick={() => { useRFStore.getState().autoLayoutForParent(target!.id); setMenu(null) }}>{$('格式化')}</Button>
+                    <Button variant="subtle" onClick={() => { enterGroupFocus(target!.id); setMenu(null); setTimeout(()=> rf.fitView?.({ padding: 0.2 }), 50) }}>进入组</Button>
+                    <Button variant="subtle" onClick={() => { useRFStore.getState().renameSelectedGroup(); setMenu(null) }}>重命名</Button>
+                    <Button variant="subtle" color="red" onClick={() => { useRFStore.getState().ungroupGroupNode(target!.id); setMenu(null) }}>解组</Button>
+                  </>
+                )
+              }
+              return (
+                <>
+                  <Button variant="subtle" onClick={() => { duplicateNode(menu.id!); setMenu(null) }}>复制一份</Button>
+                  <Button variant="subtle" color="red" onClick={() => { deleteNode(menu.id!); setMenu(null) }}>删除</Button>
+                  <Divider my={2} />
+                  <Button variant="subtle" onClick={() => { runSelected(); setMenu(null) }}>运行该节点</Button>
+                  <Button variant="subtle" onClick={() => { cancelNode(menu.id!); setMenu(null) }}>停止该节点</Button>
+                </>
+              )
+            })()}
+            {menu.type === 'edge' && menu.id && (
+              <Button variant="subtle" color="red" onClick={() => { deleteEdge(menu.id!); setMenu(null) }}>删除连线</Button>
+            )}
+          </Stack>
+        </Paper>
+      )}
+      {insertMenu.open && (() => {
+        const fromNode = nodes.find(n => n.id === insertMenu.fromNodeId)
+        const fromKind = fromNode?.data?.kind as string | undefined
+        const isFromImage = fromKind === 'image'
+
+        return (
+          <Paper
+            withBorder
+            shadow="md"
+            style={{
+              position: 'fixed',
+              left: insertMenu.x,
+              top: insertMenu.y,
+              zIndex: 70,
+              minWidth: 180,
+            }}
+            onMouseLeave={closeInsertMenu}
+          >
+            <Stack gap={4} p="xs">
+              <Text size="xs" c="dimmed">
+                {isFromImage ? '从图片继续' : '从文本继续'}
+              </Text>
+              {isFromImage ? (
+                <>
+                  <Button
+                    variant="subtle"
+                    size="xs"
+                    onClick={() => {
+                      handleInsertNodeAt('video', {
+                        x: insertMenu.x,
+                        y: insertMenu.y,
+                        fromNodeId: insertMenu.fromNodeId,
+                        fromHandle: insertMenu.fromHandle,
+                      })
+                    }}
+                  >
+                    图生视频
+                  </Button>
+                  <Button
+                    variant="subtle"
+                    size="xs"
+                    onClick={() => {
+                      handleInsertNodeAt('text', {
+                        x: insertMenu.x,
+                        y: insertMenu.y,
+                        fromNodeId: insertMenu.fromNodeId,
+                        fromHandle: insertMenu.fromHandle,
+                      })
+                    }}
+                  >
+                    反推提示词
+                  </Button>
+                </>
+              ) : (
+                <>
+                  <Button
+                    variant="subtle"
+                    size="xs"
+                    onClick={() => {
+                      handleInsertNodeAt('image', {
+                        x: insertMenu.x,
+                        y: insertMenu.y,
+                        fromNodeId: insertMenu.fromNodeId,
+                        fromHandle: insertMenu.fromHandle,
+                      })
+                    }}
+                  >
+                    文生图
+                  </Button>
+                  <Button
+                    variant="subtle"
+                    size="xs"
+                    onClick={() => {
+                      handleInsertNodeAt('video', {
+                        x: insertMenu.x,
+                        y: insertMenu.y,
+                        fromNodeId: insertMenu.fromNodeId,
+                        fromHandle: insertMenu.fromHandle,
+                      })
+                    }}
+                  >
+                    文生视频
+                  </Button>
+                </>
+              )}
+            </Stack>
+          </Paper>
+        )
+      })()}
+      {connectingType && (
+        <div style={{ position: 'fixed', left: mouse.x + 12, top: mouse.y + 12, pointerEvents: 'none', fontSize: 12, background: 'rgba(17,24,39,.85)', color: '#e5e7eb', padding: '4px 8px', borderRadius: 6 }}>
+          {$t('连接类型: {type}，拖到兼容端口', { type: getHandleTypeLabel(connectingType) })}
+        </div>
+      )}
+    </div>
+  )
+}
+
+export default function Canvas(): JSX.Element {
+  return (
+    <ReactFlowProvider>
+      <CanvasInner />
+    </ReactFlowProvider>
+  )
+}
